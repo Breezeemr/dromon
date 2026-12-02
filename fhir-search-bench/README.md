@@ -588,6 +588,49 @@ transaction's response with the DELETE first (request order 0/10). That is the
 store's transaction-response order, not the XTDB version; the 2026-10-17 run
 on beta3 shows it too.
 
+### 2.2.1 (2026-12-02)
+
+2.2.1 is a patch release focused on query performance (upstream notes: joins and
+subqueries, memory-mapped pages kept between queries, column-at-a-time filters).
+Its client pulls pgjdbc 42.7.14 (was 42.7.10), ADBC 0.25 (was 0.23) and netty
+4.2.19. The bench's `:xtdb` alias still pins netty 4.1.132, so that last change
+does not reach it.
+
+`bb flightsql-repro-release :version 2.2.1` was run on dromon `373f2cd` plus the
+version bump and exited 0: **every case and all 8 benchmark runs PASS.**
+- **Build:** server `ghcr.io/xtdb/xtdb:2.2.1` and `xtdb-aws:2.2.1`, plus client
+  `com.xtdb/xtdb-core 2.2.1`, all revision `73ec0f016`.
+- **Focused cases:** bugs 1 and 2 PASS with FlightSQL equal to pgwire. Bug 3
+  PASSes with 8 readers x 20 s and 0 bad of 131163 reads.
+- **Benchmarks:** 0 OOM kills, and contention had 0 lost updates. pgwire p50s
+  match 2.2.0's, for example single create 3.42 ms (disk) and transaction 1000
+  336 ms. FlightSQL is a little slower than on 2.2.0 for large transactions:
+  transaction 1000 is 790 ms against 705 ms, and batch 1000 is 721 ms against
+  669 ms. So the transport gap grows from about 2.1x to 2.35-2.45x on 100+
+  entries.
+
+The version comparison was run embedded on the same tree in ABBA order
+(2.2.0, 2.2.1, 2.2.1, 2.2.0), using the `:xtdb` alias with `xtdb-core` and
+`xtdb-api` overridden per run:
+- `bb bench-writes-xtdb` (100121 preloaded, 3 repeats). There were no errors
+  besides contention 412s and 0 lost updates, and every write was visible on
+  return. Preload took 11.0-11.3 s on both versions.
+  - Most workloads are within 0.96-1.07 on the median p50.
+  - Faster on 2.2.1: update-if-match 0.83, rollback 0.84, contention 0.86 and
+    single delete 0.88.
+  - Slightly slower on 2.2.1: transaction 100 at 1.07 and transaction 1000 at
+    1.05.
+- `bb bench-xtdb :max-resources 100000`. All 27 queries return the same hits
+  and page order on both versions, and load took 11.2-11.5 s.
+  - Full-result queries are 1.02-1.06 slower.
+  - Most date-sorted top-50 pages are faster: 0.73-0.86 on five of the nine
+    queries, and 0.95 on a sixth.
+  - Unsorted top-50 pages are mostly slower: 1.02-1.31 on eight of nine, 0.93 on
+    the ninth.
+  - One query regressed clearly. `code=29463-7&value-quantity=ge50` sorted by
+    `-date` went from 42 ms to 87 ms (2.06x), and the two runs on each version
+    agree within 4 ms.
+
 ### From a git commit
 
 `bb flightsql-repro-from-sha :sha <commit>` runs the same repro against XTDB
