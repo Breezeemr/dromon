@@ -2717,7 +2717,9 @@
         opt? (or (not min-val) (zero? min-val))
         type-props (if is-extension?
                      (cond-> {:fhir/extension true :optional opt?}
-                       url-val (assoc :url url-val)
+                       ;; :url is written verbatim as extension.url, which must not
+                       ;; carry the |version a profile canonical may pin.
+                       url-val (assoc :url (strip-canonical-version url-val))
                        (:code attr-type) (assoc :fhir/extension-value-type (:code attr-type)))
                      (cond-> {:fhir/slice-name slice-name :optional opt?}
                        url-val (assoc :url url-val)))
