@@ -910,15 +910,30 @@
    models any dotted FHIRPath. Reading `:col` alone yields the backbone elements
    themselves, which carry no `:reference` key, so an `_include` on any nested
    reference parameter contributed nothing at all -- `Appointment:actor` and
-   `Encounter:participant` among them."
-  [res {:keys [col sub-col]}]
+   `Encounter:participant` among them.
+
+   A descriptor carrying `:extension-url` (and not `:extension-promoted?`) is
+   the generic `extension[]` column of a SearchParameter over
+   `X.extension.where(url='<url>').value`. Only the extensions with that url
+   count, and their reference is `valueReference`: an Extension map has no
+   `:reference` key of its own, and another Reference-valued extension on the
+   same resource is not the parameter's."
+  [res {:keys [col sub-col extension-url extension-promoted?]}]
   (let [v (get res (keyword col))]
-    (if sub-col
+    (cond
+      (and extension-url (not extension-promoted?))
+      (->> (cond (sequential? v) v (map? v) [v] :else nil)
+           (filter #(and (map? %) (= extension-url (str (:url %)))))
+           (mapcat #(reference-strings (:valueReference %))))
+
+      sub-col
       (let [elements (cond
                        (sequential? v) v
                        (map? v)        [v]
                        :else           nil)]
         (mapcat #(reference-strings (get % (keyword sub-col))) elements))
+
+      :else
       (reference-strings v))))
 
 (defn- resolve-includes
