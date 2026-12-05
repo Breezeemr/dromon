@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [fhir-store.mock.core :as mock]
             [fhir-store.protocol :as db]
+            [server.compartment :as compartment]
             [server.handlers :as handlers]
             [server.middleware :as middleware]
             [jsonista.core :as json]
@@ -735,6 +736,131 @@
     (is (empty? (column-references {} {:col "participant" :sub-col "actor"})))
     (is (empty? (column-references {:participant [{}]} {:col "participant" :sub-col "actor"}))
         "a participant carrying no actor")))
+
+;; ---------------------------------------------------------------------------
+;; _include over a Reference-valued extension (:extension-url)
+;; ---------------------------------------------------------------------------
+
+(def ^:private attending-url
+  "https://example.org/StructureDefinition/encounter-attending-provider")
+
+(def ^:private other-url
+  "https://example.org/StructureDefinition/some-other-reference")
+
+(def ^:private extension-column
+  "The column `server.search-registry` emits for a reference SearchParameter
+   over `Encounter.extension.where(url='<url>').value` that no profile
+   promotes."
+  {:col "extension" :fhir-type "Extension" :array? true :extension-url attending-url})
+
+(def ^:private encounter-registries
+  {"Encounter"        {"patient"            {:type "reference"
+                                             :target ["Patient"]
+                                             :columns [{:col "subject"
+                                                        :fhir-type "Reference"
+                                                        :array? false}]}
+                       "participant"        {:type "reference"
+                                             :target ["Practitioner" "PractitionerRole"]
+                                             :columns [{:col "participant"
+                                                        :fhir-type "BackboneElement"
+                                                        :array? true
+                                                        :sub-col "individual"
+                                                        :sub-fhir-type "Reference"
+                                                        :sub-array? false}]}
+                       "attending-provider" {:type "reference"
+                                             :target ["Practitioner"]
+                                             :columns [extension-column]}}
+   "Patient"          {}
+   "Practitioner"     {}
+   "PractitionerRole" {}
+   "Organization"     {}})
+
+(defn- encounter-store
+  "A visit whose attending participant is a PractitionerRole and whose
+   attending-provider extension names the role's Practitioner, beside another
+   Reference-valued extension the parameter must not follow, and a second
+   patient's visit naming another Practitioner."
+  []
+  (let [store (make-store)]
+    (db/create-resource store tenant :Patient "p1" {:resourceType "Patient" :id "p1"})
+    (db/create-resource store tenant :Patient "p2" {:resourceType "Patient" :id "p2"})
+    (db/create-resource store tenant :Practitioner "pr1"
+                        {:resourceType "Practitioner" :id "pr1"
+                         :name [{:family "Reyes" :text "Ana Reyes"}]})
+    (db/create-resource store tenant :Practitioner "pr2"
+                        {:resourceType "Practitioner" :id "pr2"
+                         :name [{:family "Other"}]})
+    (db/create-resource store tenant :PractitionerRole "role1"
+                        {:resourceType "PractitionerRole" :id "role1"
+                         :practitioner {:reference "Practitioner/pr1"}})
+    (db/create-resource store tenant :Organization "org1"
+                        {:resourceType "Organization" :id "org1" :name "Breeze"})
+    (db/create-resource store tenant :Encounter "e1"
+                        {:resourceType "Encounter" :id "e1"
+                         :subject {:reference "Patient/p1"}
+                         :participant [{:individual {:reference "PractitionerRole/role1"}}]
+                         :extension [{:url other-url
+                                      :valueReference {:reference "Organization/org1"}}
+                                     {:url attending-url
+                                      :valueReference {:reference "Practitioner/pr1"}}]})
+    (db/create-resource store tenant :Encounter "e2"
+                        {:resourceType "Encounter" :id "e2"
+                         :subject {:reference "Patient/p2"}
+                         :extension [{:url attending-url
+                                      :valueReference {:reference "Practitioner/pr2"}}]})
+    store))
+
+(defn- encounter-search-request
+  [store params]
+  {:fhir/store           store
+   :fhir/resource-type   "Encounter"
+   :fhir/search-registry (get encounter-registries "Encounter")
+   :fhir/all-registries  encounter-registries
+   :path-params          {:tenant-id tenant}
+   :query-params         params
+   :headers              {}})
+
+(deftest column-references-reads-only-the-named-extension
+  (let [column-references #'handlers/column-references
+        enc {:extension [{:url other-url :valueReference {:reference "Organization/org1"}}
+                         {:url attending-url :valueReference {:reference "Practitioner/pr1"}}
+                         {:url attending-url :valueString "not a reference"}]}]
+    (is (= ["Practitioner/pr1"] (vec (column-references enc extension-column)))
+        "the extension's valueReference, and no other extension's")
+    (is (empty? (column-references {} extension-column)))
+    (is (empty? (column-references {:extension [{:url other-url
+                                                 :valueReference {:reference "Organization/org1"}}]}
+                                   extension-column)))))
+
+(deftest include-resolves-a-reference-extension-column
+  (let [resp (handlers/search-type
+               (encounter-search-request (encounter-store)
+                                         {"_id" "e1"
+                                          "_include" "Encounter:attending-provider"}))]
+    (is (= 200 (:status resp)))
+    (is (= #{"pr1"} (included-ids resp))
+        "the attending-provider extension's Practitioner, not the Organization
+         another extension names")))
+
+(deftest include-of-an-extension-passes-the-patient-compartment
+  ;; A patient token searches through the compartment-filtering store. The
+  ;; Encounter is confined to the launch patient; the included Practitioner
+  ;; and PractitionerRole lie outside the Patient compartment and pass, as
+  ;; they do for `Encounter:participant`.
+  (let [store (compartment/filtering-store (encounter-store)
+                                           {:patient-id "p1"
+                                            :all-registries encounter-registries})
+        resp (handlers/search-type
+               (encounter-search-request store
+                                         {"_include" ["Encounter:participant"
+                                                      "Encounter:attending-provider"]}))
+        matches (->> (get-in resp [:body :entry])
+                     (filter #(= "match" (get-in % [:search :mode])))
+                     (map (comp :id :resource)))]
+    (is (= 200 (:status resp)))
+    (is (= ["e1"] (vec matches)) "only the launch patient's visit")
+    (is (= #{"role1" "pr1"} (included-ids resp))
+        "the role from the participant and its Practitioner from the extension")))
 
 ;; ---------------------------------------------------------------------------
 ;; Bundle.total on a paginated searchset
