@@ -2042,3 +2042,23 @@
             (generate-inherited false hook (multi-slice-sds ["SecA" "SecB"]))]
         (is (m/validate (schema "Sheet2") (entry2 "P" "tidA") options))
         (is (empty? uncompiled))))))
+
+(deftest extension-slice-url-drops-the-profile-version-test
+  (testing "a slice profiling a version-pinned extension canonical keeps only the bare
+            canonical in :url, which the encoder writes verbatim as extension.url"
+    (let [sa (atom {})
+          url (inh-url "Holder")
+          sd {:url url :version inh-version :name "Holder" :kind "logical" :type "Holder"
+              :differential
+              {:element [{:id "Holder" :path "Holder"}
+                         {:id "Holder.extension" :path "Holder.extension"
+                          :type [{:code "Extension"}] :min 0 :max "*"
+                          :slicing {:discriminator [{:type "value" :path "url"}] :rules "open"}}
+                         {:id "Holder.extension:note" :path "Holder.extension" :sliceName "note"
+                          :type [{:code "Extension" :profile [(str (inh-url "note") "|1.2.3")]}]
+                          :min 0 :max "*"}]}}
+          _ (binding [fdm/*schema-atom* sa]
+              ((fdm/structure-definition->schema sa) sd))
+          ext-props (->> (tree-seq coll? seq (:form (get @sa (fdm/uri->kw2 url inh-version))))
+                         (filter #(and (map? %) (:fhir/extension %))))]
+      (is (= [(inh-url "note")] (mapv :url ext-props))))))
