@@ -446,6 +446,10 @@
    patternString accepts another version. A complex pattern (a map, such as
    patternCodeableConcept) is still not compiled.
 
+   It may also be a function of the ElementDefinition, true for the elements
+   whose scalar pattern compiles: a package can state SHOULD or MAY text as a
+   pattern, and a driver then enforces only the patterns it trusts.
+
    Off by default, so a package generated without a driver that opts in keeps
    byte-identical output. See doc/inherited-slices-and-slice-counts.md
    section 13."
@@ -2483,7 +2487,9 @@
 
 (defn attr->value-schema-patch [acc id attr-type {attr-max :max :as main-attr} sub-elements main-path]
   (let [fixed-k (or (first (filter #(str/starts-with? (name %) "fixed") (keys main-attr)))
-                    (when *primitive-pattern-as-fixed*
+                    (when (if (fn? *primitive-pattern-as-fixed*)
+                            (*primitive-pattern-as-fixed* main-attr)
+                            *primitive-pattern-as-fixed*)
                       (first (filter #(and (str/starts-with? (name %) "pattern") (not (coll? (get main-attr %))))
                                      (keys main-attr)))))
         fixed-v (when fixed-k (get main-attr fixed-k))

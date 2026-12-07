@@ -837,6 +837,13 @@ that agree 1,599 / 421 / 478 to 1,616 / 425 / 482; Schematron-only 83 / 12 / 23 
 The seeds' findings are unchanged, and so are the false rejections over the Schematron-clean
 mutants (24 / 2 / 6, every one a deleted templateId of the template itself).
 
+**A predicate instead of true (2026-12-07).** `*primitive-pattern-as-fixed*` may be a function
+of the ElementDefinition. A package can flatten SHOULD or MAY text into a pattern (an `id`
+whose `@root` SHOULD be a given OID, a code that SHOULD come from a value set), and enforcing
+those rejects conformant instances. With a function, only the elements it answers true for
+take the fixed-value path; a `fixed*` value compiles whatever it answers. True and false
+behave as before. `primitive-pattern-as-fixed-test` gains the predicate case.
+
 ## 14. A slice minimum that holds only when the field is present (2026-11-23)
 
 **Mechanism.** `*compile-slice-counts*` makes a field with a counted slice of minimum

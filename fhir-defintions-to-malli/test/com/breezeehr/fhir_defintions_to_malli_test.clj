@@ -1060,7 +1060,14 @@
       (is (not (m/validate sch {:f "b"})))))
   (testing "off by default, the pattern is left out and any value passes"
     (is (false? fdm/*primitive-pattern-as-fixed*))
-    (is (m/validate (primitive-pattern-scenario false {:patternString "2021-08-01"}) {:f "2019-12-01"}))))
+    (is (m/validate (primitive-pattern-scenario false {:patternString "2021-08-01"}) {:f "2019-12-01"})))
+  (testing "a predicate compiles only the patterns it accepts"
+    (let [only-f? (fn [element] (= "TP.f" (:id element)))
+          never? (constantly false)]
+      (is (not (m/validate (primitive-pattern-scenario only-f? {:patternString "a"}) {:f "b"})))
+      (is (m/validate (primitive-pattern-scenario never? {:patternString "a"}) {:f "b"}))
+      (is (not (m/validate (primitive-pattern-scenario never? {:fixedString "a"}) {:f "b"}))
+          "a fixed value compiles whatever the predicate answers"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Inherited slicings (doc/inherited-slices-and-slice-counts.md section 3)
