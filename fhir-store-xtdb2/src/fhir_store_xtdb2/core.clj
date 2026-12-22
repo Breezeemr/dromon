@@ -696,6 +696,32 @@
       :else
       [(format "\"%s\" = ?" col-name) [v-val]])))
 
+(defn- versioned-reference-value?
+  "True for a relative version-specific reference string, Type/id/_history/n."
+  [v]
+  (boolean (and (string? v) (re-matches #"[A-Z][A-Za-z0-9]*/[^/]+/_history/[^/]+" v))))
+
+(defn- reference-search-values
+  "The reference strings a search value names: the value itself, and for a
+   bare id also Type/id for the first target type. A version-specific value
+   never gets here (see refuse-versioned-reference-param!)."
+  [v target]
+  (let [target-type (first target)]
+    (if (and target-type (not (str/includes? v "/")))
+      [v (str target-type "/" v)]
+      [v])))
+
+(defn- reference-match-sql
+  "[sql params] matching the reference string `ref-expr` against `values`:
+   equal to a value, or starting with value + \"/_history/\", so a stored
+   version-specific reference is found by its Type/id. POSITION, not LIKE,
+   for the reason given at string-prefix-sql."
+  [ref-expr values]
+  [(str "(" (str/join " OR " (repeat (count values)
+                                     (format "%s = ? OR POSITION(? IN %s) = 1" ref-expr ref-expr)))
+        ")")
+   (vec (mapcat (fn [v] [v (str v "/_history/")]) values))])
+
 (defn- build-reference-col-condition
   "Builds parameterized SQL for a single reference-type column.
    Returns [sql-fragment params-vector].
@@ -705,10 +731,11 @@
         fhir-type (:fhir-type col)
         array? (:array? col)
         sub-col (:sub-col col)
-        ;; Determine the reference prefix from target (e.g., "Patient/")
-        target-type (first target)
-        with-prefix-val (when (and target-type (not (str/includes? v-val "/")))
-                          (str target-type "/" v-val))]
+        values (reference-search-values v-val target)
+        exists (fn [elem-ref-expr]
+                 (let [[sql params] (reference-match-sql elem-ref-expr values)]
+                   [(format "(EXISTS (SELECT 1 FROM UNNEST(\"%s\") AS r(val) WHERE %s))" col-name sql)
+                    params]))]
     (cond
       ;; Canonical URL field (stored as plain string, not a Reference struct)
       (= fhir-type "canonical")
@@ -716,36 +743,19 @@
 
       ;; Nested reference in array (e.g., Encounter.location.location)
       (and sub-col array?)
-      (if with-prefix-val
-        [(format "(EXISTS (SELECT 1 FROM UNNEST(\"%s\") AS l(val) WHERE (l.val).\"%s\".\"reference\" = ? OR (l.val).\"%s\".\"reference\" = ?))"
-                 col-name sub-col sub-col)
-         [v-val with-prefix-val]]
-        [(format "(EXISTS (SELECT 1 FROM UNNEST(\"%s\") AS l(val) WHERE (l.val).\"%s\".\"reference\" = ?))"
-                 col-name sub-col)
-         [v-val]])
+      (exists (format "(r.val).\"%s\".\"reference\"" sub-col))
 
       ;; Nested reference in struct
       sub-col
-      (let [ref-expr (format "(\"%s\").\"%s\".\"reference\"" col-name sub-col)]
-        (if with-prefix-val
-          [(format "(%s = ? OR %s = ?)" ref-expr ref-expr) [v-val with-prefix-val]]
-          [(format "%s = ?" ref-expr) [v-val]]))
+      (reference-match-sql (format "(\"%s\").\"%s\".\"reference\"" col-name sub-col) values)
 
       ;; Simple array of references
       array?
-      (if with-prefix-val
-        [(format "(EXISTS (SELECT 1 FROM UNNEST(\"%s\") AS r(val) WHERE (r.val).\"reference\" = ? OR (r.val).\"reference\" = ?))"
-                 col-name)
-         [v-val with-prefix-val]]
-        [(format "(EXISTS (SELECT 1 FROM UNNEST(\"%s\") AS r(val) WHERE (r.val).\"reference\" = ?))"
-                 col-name)
-         [v-val]])
+      (exists "(r.val).\"reference\"")
 
       ;; Simple reference field
       :else
-      (if with-prefix-val
-        [(format "((\"%s\").\"reference\" = ? OR (\"%s\").\"reference\" = ?)" col-name col-name) [v-val with-prefix-val]]
-        [(format "(\"%s\").\"reference\" = ?" col-name) [v-val]]))))
+      (reference-match-sql (format "(\"%s\").\"reference\"" col-name) values))))
 
 (defn- period-start-condition
   "Builds a parameterized SQL condition applying a FHIR date search value to
@@ -1292,11 +1302,8 @@
 
 (defn- reference-expr-condition
   [expr value-str target]
-  (let [ref-expr (format "(%s).\"reference\"" expr)
-        target-type (first target)]
-    (if (and target-type (not (str/includes? value-str "/")))
-      [(format "(%s = ? OR %s = ?)" ref-expr ref-expr) [value-str (str target-type "/" value-str)]]
-      [(format "%s = ?" ref-expr) [value-str]])))
+  (reference-match-sql (format "(%s).\"reference\"" expr)
+                       (reference-search-values value-str target)))
 
 (defn- component-value-condition
   "One composite part applied to one value of a component column, or nil when
@@ -1475,12 +1482,29 @@
                     {:fhir/status 400 :fhir/code "not-supported"
                      :param (name param-name) :modifier modifier}))))
 
+(defn refuse-versioned-reference-param!
+  "Throws a 400 for a reference search value naming a version
+   (Type/id/_history/n). R4B defines no such value, and matching it by its
+   Type/id would return references to every version without saying so."
+  [param-name search-param value]
+  (when (= "reference" (:type search-param))
+    (doseq [v (if (string? value) [value] value)
+            part (str/split (str v) #",")]
+      (when (versioned-reference-value? part)
+        (throw (ex-info (str "Reference search value " part
+                             " names a version; search by Type/id instead")
+                        {:fhir/status 400 :fhir/code "not-supported"
+                         :param (name param-name)}))))))
+
 (defn- refuse-modified-params!
-  "[[refuse-modified-param!]] for every parameter of a search, BEFORE the query
-   runs: a failed query is answered empty, which would hide the refusal."
+  "[[refuse-modified-param!]] and [[refuse-versioned-reference-param!]] for
+   every parameter of a search, BEFORE the query runs: a failed query is
+   answered empty, which would hide the refusal."
   [params search-registry]
-  (doseq [k (keys params)]
-    (refuse-modified-param! k (get search-registry (name k)))))
+  (doseq [[k v] params
+          :let [sp (get search-registry (name k))]]
+    (refuse-modified-param! k sp)
+    (refuse-versioned-reference-param! k sp v)))
 
 (defn- build-condition
   "Builds a parameterized SQL WHERE condition for a search parameter.
