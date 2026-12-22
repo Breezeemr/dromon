@@ -1,7 +1,7 @@
 (ns fhir-store-xtdb2.versioned-reference-search-test
   "A reference search by Type/id also finds a version-specific reference
-   (Type/id/_history/n), and a versioned search value matches by its Type/id:
-   the version is not part of what a reference search compares."
+   (Type/id/_history/n). A versioned search value is refused with a 400:
+   R4B defines none, and matching it by Type/id would hide the version."
   (:require [clojure.test :refer [deftest is testing]]
             [malli.core :as m]
             [fhir-store-xtdb2.core :as core-db]
@@ -44,7 +44,7 @@
    :hospitalization {:origin {:reference (ref-of "Location")}}
    :participant [{:individual {:reference (ref-of "Practitioner")}}]})
 
-(deftest a-reference-search-ignores-the-version
+(deftest a-reference-search-matches-every-version
   (let [store (core-db/create-xtdb-store {:resource/schemas [encounter-schema]})
         tenant "versioned-refs"
         found (fn [param value]
@@ -58,8 +58,10 @@
         (testing param
           (is (= #{"versioned" "plain"} (found param (str type "/x1"))) "by Type/id")
           (is (= #{"versioned" "plain"} (found param "x1")) "by bare id")
-          (is (= #{"versioned" "plain"} (found param (str type "/x1/_history/3"))) "by the stored version")
-          (is (= #{"versioned" "plain"} (found param (str type "/x1/_history/9"))) "by another version")
+          (doseq [value [(str type "/x1/_history/3") (str "x1," type "/x1/_history/9")]]
+            (is (= 400 (try (found param value) nil
+                            (catch clojure.lang.ExceptionInfo e (:fhir/status (ex-data e)))))
+                (str "a versioned value is refused: " value)))
           (is (= #{"longer-id"} (found param (str type "/x10"))) "an id is not a prefix of another")))
       (is (= {:reference "Patient/x1/_history/3"}
              (:subject (db/read-resource store tenant :Encounter "versioned")))

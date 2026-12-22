@@ -696,15 +696,17 @@
       :else
       [(format "\"%s\" = ?" col-name) [v-val]])))
 
+(defn- versioned-reference-value?
+  "True for a relative version-specific reference string, Type/id/_history/n."
+  [v]
+  (boolean (and (string? v) (re-matches #"[A-Z][A-Za-z0-9]*/[^/]+/_history/[^/]+" v))))
+
 (defn- reference-search-values
-  "The reference strings a search value names: a version-specific value
-   (Type/id/_history/n) is taken as its Type/id, and a bare id also names
-   Type/id for the first target type."
-  [v-val target]
-  (let [v (if-let [[_ base] (re-matches #"([A-Z][A-Za-z0-9]*/[^/]+)/_history/[^/]+" v-val)]
-            base
-            v-val)
-        target-type (first target)]
+  "The reference strings a search value names: the value itself, and for a
+   bare id also Type/id for the first target type. A version-specific value
+   never gets here (see refuse-versioned-reference-param!)."
+  [v target]
+  (let [target-type (first target)]
     (if (and target-type (not (str/includes? v "/")))
       [v (str target-type "/" v)]
       [v])))
@@ -1480,12 +1482,29 @@
                     {:fhir/status 400 :fhir/code "not-supported"
                      :param (name param-name) :modifier modifier}))))
 
+(defn refuse-versioned-reference-param!
+  "Throws a 400 for a reference search value naming a version
+   (Type/id/_history/n). R4B defines no such value, and matching it by its
+   Type/id would return references to every version without saying so."
+  [param-name search-param value]
+  (when (= "reference" (:type search-param))
+    (doseq [v (if (string? value) [value] value)
+            part (str/split (str v) #",")]
+      (when (versioned-reference-value? part)
+        (throw (ex-info (str "Reference search value " part
+                             " names a version; search by Type/id instead")
+                        {:fhir/status 400 :fhir/code "not-supported"
+                         :param (name param-name)}))))))
+
 (defn- refuse-modified-params!
-  "[[refuse-modified-param!]] for every parameter of a search, BEFORE the query
-   runs: a failed query is answered empty, which would hide the refusal."
+  "[[refuse-modified-param!]] and [[refuse-versioned-reference-param!]] for
+   every parameter of a search, BEFORE the query runs: a failed query is
+   answered empty, which would hide the refusal."
   [params search-registry]
-  (doseq [k (keys params)]
-    (refuse-modified-param! k (get search-registry (name k)))))
+  (doseq [[k v] params
+          :let [sp (get search-registry (name k))]]
+    (refuse-modified-param! k sp)
+    (refuse-versioned-reference-param! k sp v)))
 
 (defn- build-condition
   "Builds a parameterized SQL WHERE condition for a search parameter.
