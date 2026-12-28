@@ -273,6 +273,7 @@
   (download-fhir/download-and-extract-uscore! "STU8.0.1" :force? force-download?)
   (download-fhir/download-and-extract-davinci-crd! "2.0.1" :force? force-download?)
   (download-fhir/download-and-extract-qicore! "7.0.2" :force? force-download?)
+  (download-fhir/download-and-extract-deqm! "1.0.0" :force? force-download?)
 
   (println "\n=== Planning all packages ===")
   (let [;; R4B ships as a bundle directory and SDC as a published `site` tree, so
@@ -305,6 +306,12 @@
                             :overrides uscore-overrides)
         davinci-desc (gen/read-package-descriptor "scratch/davinci-crd/2.0.1/package")
         qicore-desc  (gen/read-package-descriptor "scratch/qicore/7.0.2/package")
+        ;; DEQM uses R5 cross-version extensions (MeasureReport.group linkId) without
+        ;; declaring a package for them: the IG Publisher resolves the
+        ;; http://hl7.org/fhir/5.0/StructureDefinition/extension-* canonicals implicitly.
+        ;; Here they come from xver, so that dependency is declared for it.
+        deqm-desc    (assoc-in (gen/read-package-descriptor "scratch/deqm/1.0.0/package")
+                               [:dependencies "hl7.fhir.uv.xver-r5.r4"] "0.1.0")
         r4b-plan     (gen/plan (version-sources "scratch/definitions.json/") #{nil})
         r4b-urls     (into #{nil} (map :url) r4b-plan)
         fhirext-plan (gen/plan [{:type :directory :path "scratch/fhir-extensions/5.3.0-ballot-tc1/package"}]
@@ -331,9 +338,20 @@
                                   (:url %))
                               (gen/plan [{:type :directory :path "scratch/qicore/7.0.2/package"}]
                                         davinci-urls :skip-missing true))
+        qicore-urls  (into davinci-urls (map :url) qicore-plan)
+        ;; Only the DEQM 1.0.0 (universal realm) data-exchange MeasureReport profile and
+        ;; the three DEQM extensions it slices. The rest of DEQM (gaps in care, the
+        ;; individual and summary reports) is left out of the run.
+        deqm-plan    (filterv #(contains? #{"http://hl7.org/fhir/uv/deqm/StructureDefinition/deqm-dataexchangemeasurereport"
+                                            "http://hl7.org/fhir/uv/deqm/StructureDefinition/deqm-submitDataUpdateType"
+                                            "http://hl7.org/fhir/uv/deqm/StructureDefinition/deqm-reportingVendor"
+                                            "http://hl7.org/fhir/uv/deqm/StructureDefinition/deqm-dataLocation"}
+                                          (:url %))
+                              (gen/plan [{:type :directory :path "scratch/deqm/1.0.0/package"}]
+                                        qicore-urls :skip-missing true))
         ;; Pipeline order; a canonical defined by two packages keeps both, and the
         ;; reference decides which is meant.
-        [r4b-desc fhirext-desc xver-desc sdc-desc uscore-desc davinci-desc qicore-desc
+        [r4b-desc fhirext-desc xver-desc sdc-desc uscore-desc davinci-desc qicore-desc deqm-desc
          :as packages]
         (gen/prepare-packages
          [(assoc r4b-desc     :plan r4b-plan)
@@ -342,12 +360,13 @@
           (assoc sdc-desc     :plan sdc-plan)
           (assoc uscore-desc  :plan uscore-plan)
           (assoc davinci-desc :plan davinci-plan)
-          (assoc qicore-desc  :plan qicore-plan)])
+          (assoc qicore-desc  :plan qicore-plan)
+          (assoc deqm-desc    :plan deqm-plan)])
         index        (gen/canonical-index packages)
         unresolved   (atom [])]
     (println "  planned" (+ (count r4b-plan) (count fhirext-plan) (count xver-plan)
                             (count sdc-plan) (count uscore-plan) (count davinci-plan)
-                            (count qicore-plan))
+                            (count qicore-plan) (count deqm-plan))
              "definitions;" (count index) "distinct canonicals indexed")
     (gen/check-references! packages index)
 
@@ -362,6 +381,7 @@
             uscore-pkg  (conj base-dir "uscore8")
             davinci-pkg (conj base-dir "davinci")
             qicore-pkg  (conj base-dir "qicore")
+            deqm-pkg    (conj base-dir "deqm")
 
             ;; --- 1. R4B base ---
             _           (println "\n=== Step 1: R4B base definitions ===")
@@ -452,7 +472,17 @@
                                                      {:name "fhir-extensions" :relative-path "../fhir-extensions"}
                                                      {:name "xver" :relative-path "../xver"}
                                                      {:name "sdc" :relative-path "../sdc"}
-                                                     {:name "uscore8" :relative-path "../uscore8"}])]
+                                                     {:name "uscore8" :relative-path "../uscore8"}])
+
+            ;; --- 10. DEQM data-exchange MeasureReport profile ---
+            ;; Written so a CapabilityStatement can name deqm-dataexchangemeasurereport as a
+            ;; supported profile. No SearchParameters: the statement's own type entry supplies
+            ;; them.
+            _           (println "\n=== Step 10: DEQM data-exchange MeasureReport profile ===")
+            deqm-result (gen/generate! sa staging-dir (conj deqm-pkg "src") deqm-plan :package deqm-desc)
+            _           (write-deps-edn! deqm-pkg [{:name "r4b" :relative-path "../r4b"}
+                                                   {:name "fhir-extensions" :relative-path "../fhir-extensions"}
+                                                   {:name "xver" :relative-path "../xver"}])]
         (report-unresolved-profiles! @unresolved)
         {:r4b            r4b-result
          :xver           xver-result
@@ -461,8 +491,9 @@
          :uscore         uscore-result
          :davinci        davinci-result
          :qicore         qicore-result
+         :deqm           deqm-result
          :capability     cap-result
          :search-params  {:r4b r4b-sp :fhir-extensions fhirext-sp :sdc sdc-sp :uscore uscore-sp}
          :unresolved-profiles @unresolved
          :canonical-index index
-         :urls           (into davinci-urls (map :url) qicore-plan)}))))
+         :urls           (into qicore-urls (map :url) deqm-plan)}))))
